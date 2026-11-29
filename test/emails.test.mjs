@@ -276,3 +276,78 @@ test('a .mjmlconfig in the working directory cannot make the server load code', 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------- send_email ----------
+
+function sendClient({ contacts = {}, sendAnswer = { success: true } } = {}) {
+  const calls = [];
+  return {
+    calls,
+    v1: {
+      get: (url, opts) => {
+        calls.push({ method: 'get', url, params: opts?.params });
+        const term = String(opts?.params?.search ?? '').replace(/^email:/, '');
+        const found = contacts[term] ? { [contacts[term]]: { id: contacts[term] } } : {};
+        return Promise.resolve({ data: { contacts: found } });
+      },
+      post: (url, body) => { calls.push({ method: 'post', url, body }); return Promise.resolve({ data: sendAnswer }); },
+    },
+  };
+}
+
+test('send_email posts once per contact to /emails/{id}/contact/{contactId}/send', async () => {
+  const client = sendClient();
+  const result = await toolHandlers.send_email(client, { emailId: 586, contactIds: [2143167, 2141843] });
+  assert.deepEqual(client.calls.map(c => c.url), ['/emails/586/contact/2143167/send', '/emails/586/contact/2141843/send']);
+  assert.equal(result.isError, undefined);
+  assert.match(text(result), /sent to 2 contact/);
+});
+
+test('send_email looks contact emails up first and reports one it cannot find', async () => {
+  const client = sendClient({ contacts: { 'a@example.com': 11 } });
+  const result = await toolHandlers.send_email(client, { emailId: 5, contactEmails: ['a@example.com', 'missing@example.com'] });
+  assert.deepEqual(client.calls.filter(c => c.method === 'post').map(c => c.url), ['/emails/5/contact/11/send']);
+  assert.equal(result.isError, true);
+  assert.match(text(result), /1 sent, 1 not sent/);
+  assert.match(text(result), /missing@example.com: no contact/);
+});
+
+test('send_email refuses a missing email id', async () => {
+  const result = await toolHandlers.send_email(sendClient(), { contactIds: [1] });
+  assert.equal(result.isError, true);
+});
+
+// ---------- translations and brief answers ----------
+
+test('create_email_template sends the language and the template translation parent', async () => {
+  const client = fakeClient();
+  const result = await toolHandlers.create_email_template(client, {
+    name: 'W+ [DE]', subject: 'Hallo', customHtml: '<p>x</p>', language: 'de', translationParentId: 900, brief: true,
+  });
+  const body = client.calls.find(c => c.method === 'post').body;
+  assert.equal(body.language, 'de');
+  assert.equal(body.templateTranslationParent, 900);
+  assert.equal(body.emailType, 'template');
+  assert.equal('translationParentId' in body, false);
+  assert.doesNotMatch(text(result), /customHtml/);
+});
+
+test('create_email_template uses the segment parent field for a list email', async () => {
+  const client = fakeClient();
+  await toolHandlers.create_email_template(client, { name: 'L', subject: 's', emailType: 'list', translationParentId: 3 });
+  const body = client.calls.find(c => c.method === 'post').body;
+  assert.equal(body.segmentTranslationParent, 3);
+  assert.equal('templateTranslationParent' in body, false);
+});
+
+test('update_email with brief answers in one short line', async () => {
+  const client = fakeClient({ existingEmail: { id: 7, emailType: 'template' } });
+  const result = await toolHandlers.update_email(client, { id: 7, isPublished: true, brief: true });
+  assert.ok(text(result).length < 400);
+  assert.equal('brief' in client.calls.find(c => c.method === 'patch').body, false);
+});
+
+test('update_email rejects a bad translation parent id', async () => {
+  const result = await toolHandlers.update_email(fakeClient(), { id: 7, translationParentId: 'x' });
+  assert.equal(result.isError, true);
+});

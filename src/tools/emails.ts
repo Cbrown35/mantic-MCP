@@ -11,6 +11,41 @@ const RESERVED_BUILDER_KEYS = ['grapesjsbuilder', 'emailform'];
 
 const TRANSLATION_PARENT_KEYS = ['translationParent', 'templateTranslationParent', 'segmentTranslationParent'];
 
+const LANGUAGE_DESCRIPTION = 'Language code of this email, e.g. en, de, es, ar, zh (Mautic matches it to the contact\'s preferred locale).';
+const TRANSLATION_PARENT_DESCRIPTION =
+  'Make this email a translation of the given email (its translation parent). Mautic then sends this child to ' +
+  'contacts whose preferred locale matches its language, so a child must be published or those contacts get nothing.';
+const BRIEF_DESCRIPTION = 'Return only the id, name, language, published state and translation parent instead of the whole email.';
+
+/** The few fields worth echoing back after a save when the caller asked for a brief answer. */
+function briefEmail(email: any): string {
+  const parent = email?.translationParent;
+  return JSON.stringify({
+    id: email?.id,
+    name: email?.name,
+    subject: email?.subject,
+    language: email?.language,
+    isPublished: email?.isPublished,
+    emailType: email?.emailType,
+    translationParent: parent && typeof parent === 'object' ? parent.id : parent ?? null,
+  });
+}
+
+/**
+ * Turn `translationParentId` into the parent field Mautic's email form reads,
+ * which depends on the email type (template or list).
+ */
+function applyTranslationParent(fields: Record<string, any>, emailType: string | undefined): string | null {
+  if (!Object.prototype.hasOwnProperty.call(fields, 'translationParentId')) return null;
+  const parentId = fields.translationParentId;
+  delete fields.translationParentId;
+  if (!/^[1-9]\d*$/.test(String(parentId ?? ''))) return 'translationParentId must be a positive whole number.';
+  const type = fields.emailType ?? emailType ?? 'template';
+  if (fields.emailType === undefined) fields.emailType = type;
+  fields[type === 'list' ? 'segmentTranslationParent' : 'templateTranslationParent'] = Number(parentId);
+  return null;
+}
+
 function errorResult(text: string): ToolResult {
   return { content: [{ type: 'text', text }], isError: true };
 }
@@ -133,7 +168,10 @@ export const toolDefinitions: ToolDefinition[] = [
   // Existing email tools
   {
     name: 'send_email',
-    description: 'Send an email to specific contacts',
+    description:
+      'Send a template email to specific contacts, one by one (Mautic sends a template email to one contact per ' +
+      'request). The email you name is sent as it is: Mautic does not swap in a translation here, so pick the ' +
+      'language child yourself. Contacts given by email address are looked up first; one not found is reported.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -141,6 +179,7 @@ export const toolDefinitions: ToolDefinition[] = [
         contactIds: { type: 'array', items: { type: 'number' }, description: 'Array of contact IDs' },
         contactEmails: { type: 'array', items: { type: 'string' }, description: 'Array of contact emails' },
       },
+      required: ['emailId'],
     },
   },
   {
@@ -183,6 +222,9 @@ export const toolDefinitions: ToolDefinition[] = [
         plainText: { type: 'string', description: 'Plain text content' },
         emailType: { type: 'string', enum: ['template', 'list'], description: 'Email type' },
         isPublished: { type: 'boolean', description: 'Publish immediately' },
+        language: { type: 'string', description: LANGUAGE_DESCRIPTION },
+        translationParentId: { type: 'number', description: TRANSLATION_PARENT_DESCRIPTION },
+        brief: { type: 'boolean', description: BRIEF_DESCRIPTION },
       },
       required: ['name', 'subject'],
     },
@@ -205,6 +247,9 @@ export const toolDefinitions: ToolDefinition[] = [
         customMjml: { type: 'string', description: CUSTOM_MJML_DESCRIPTION },
         plainText: { type: 'string', description: 'Plain text content' },
         isPublished: { type: 'boolean', description: 'Published or not' },
+        language: { type: 'string', description: LANGUAGE_DESCRIPTION },
+        translationParentId: { type: 'number', description: TRANSLATION_PARENT_DESCRIPTION },
+        brief: { type: 'boolean', description: BRIEF_DESCRIPTION },
         allowMjmlDesync: {
           type: 'boolean',
           description:
@@ -268,14 +313,51 @@ export const toolDefinitions: ToolDefinition[] = [
 
 export const toolHandlers: Record<string, ToolHandler> = {
   async send_email(client: MauticApiClient, args: any) {
-    const { emailId, contactIds, contactEmails } = args;
-    const data: any = { id: emailId };
-    if (contactIds) data.contactIds = contactIds;
-    if (contactEmails) data.contactEmails = contactEmails;
+    const { emailId, contactIds, contactEmails } = args ?? {};
+    if (!/^[1-9]\d*$/.test(String(emailId ?? ''))) return errorResult('emailId must be a positive whole number.');
+    const ids: number[] = [];
+    const lines: string[] = [];
+    let failed = 0;
 
-    const response = await client.v1.post(`/emails/${emailId}/contact/send`, data);
+    for (const id of Array.isArray(contactIds) ? contactIds : []) {
+      if (/^[1-9]\d*$/.test(String(id))) ids.push(Number(id));
+      else { lines.push(`${id}: not a contact id`); failed++; }
+    }
+    // Mautic's send route takes a contact id, so look addresses up first.
+    for (const address of Array.isArray(contactEmails) ? contactEmails : []) {
+      const found = await client.v1.get('/contacts', { params: { search: `email:${address}`, limit: 2 } });
+      const contacts = Object.values(found.data?.contacts ?? {}) as any[];
+      if (contacts.length !== 1) {
+        lines.push(`${address}: ${contacts.length ? 'more than one contact has this address' : 'no contact with this address'}`);
+        failed++;
+        continue;
+      }
+      ids.push(Number(contacts[0].id));
+    }
+    if (!ids.length && !lines.length) return errorResult('Give contactIds or contactEmails.');
+
+    for (const contactId of ids) {
+      try {
+        const response = await client.v1.post(`/emails/${emailId}/contact/${contactId}/send`, {});
+        if (response.data?.success === false || response.data?.success === 0) {
+          lines.push(`contact ${contactId}: not sent (${JSON.stringify(response.data)})`);
+          failed++;
+        } else {
+          lines.push(`contact ${contactId}: sent`);
+        }
+      } catch (error: any) {
+        const detail = error?.response?.data ? JSON.stringify(error.response.data) : (error?.message ?? String(error));
+        lines.push(`contact ${contactId}: not sent (${detail})`);
+        failed++;
+      }
+    }
+    const sent = lines.filter(line => line.endsWith(': sent')).length;
+    const headline = failed
+      ? `Email ${emailId}: ${sent} sent, ${failed} not sent.`
+      : `Email ${emailId} sent to ${sent} contact(s).`;
     return {
-      content: [{ type: 'text', text: `Email sent successfully:\n${JSON.stringify(response.data, null, 2)}` }],
+      content: [{ type: 'text', text: `${headline}\n${lines.join('\n')}` }],
+      ...(failed ? { isError: true } : {}),
     };
   },
 
@@ -301,9 +383,11 @@ export const toolHandlers: Record<string, ToolHandler> = {
   },
 
   async create_email_template(client: MauticApiClient, args: any) {
-    const { customMjml, ...fields } = args ?? {};
+    const { customMjml, brief, ...fields } = args ?? {};
     const rawError = rawBuilderPayloadError(fields);
     if (rawError) return errorResult(rawError);
+    const parentError = applyTranslationParent(fields, undefined);
+    if (parentError) return errorResult(parentError);
 
     let notes: string[] = [];
     if (customMjml !== undefined) {
@@ -322,13 +406,13 @@ export const toolHandlers: Record<string, ToolHandler> = {
       if (check.error) { headline = `Email template ${email?.id ?? ''} created, with a problem: ${check.error}`; isError = true; }
     }
     return {
-      content: [{ type: 'text', text: withNotes(headline, notes) + `\n${JSON.stringify(email, null, 2)}` }],
+      content: [{ type: 'text', text: withNotes(headline, notes) + `\n${brief === true ? briefEmail(email) : JSON.stringify(email, null, 2)}` }],
       ...(isError ? { isError: true } : {}),
     };
   },
 
   async update_email(client: MauticApiClient, args: any) {
-    const { id, customMjml, allowMjmlDesync, ...fields } = args ?? {};
+    const { id, customMjml, allowMjmlDesync, brief, ...fields } = args ?? {};
     if (!/^[1-9]\d*$/.test(String(id ?? ''))) return errorResult('id must be a positive whole number.');
     const rawError = rawBuilderPayloadError(fields);
     if (rawError) return errorResult(rawError);
@@ -358,6 +442,8 @@ export const toolHandlers: Record<string, ToolHandler> = {
         '(the HTML is compiled from it), or set allowMjmlDesync to true to change the HTML anyway.',
       );
     }
+    const parentError = applyTranslationParent(fields, current.emailType);
+    if (parentError) return errorResult(parentError);
     keepFieldsMauticResets(fields, current);
 
     const response = await client.v1.patch(`/emails/${id}/edit`, fields);
@@ -370,7 +456,7 @@ export const toolHandlers: Record<string, ToolHandler> = {
       if (check.error) { headline = `Email ${id} updated, with a problem: ${check.error}`; isError = true; }
     }
     return {
-      content: [{ type: 'text', text: withNotes(headline, notes) + `\n${JSON.stringify(email, null, 2)}` }],
+      content: [{ type: 'text', text: withNotes(headline, notes) + `\n${brief === true ? briefEmail(email) : JSON.stringify(email, null, 2)}` }],
       ...(isError ? { isError: true } : {}),
     };
   },
